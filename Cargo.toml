@@ -1,0 +1,30 @@
+[package]
+name = "claude-manager"
+version = "1.0.0"
+edition = "2021"
+
+[dependencies]
+wry = "0.58"
+tao = "0.38"
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+uuid = { version = "1", features = ["v4"] }
+winreg = "0.52"
+walkdir = "2"
+chrono = "0.4"
+regex = "1"
+raw-window-handle = "0.6"
+image = { version = "0.25", default-features = false, features = ["ico"] }
+
+[dependencies.windows]
+version = "0.62"
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_UI_Shell",
+]
+
+[profile.release]
+strip = true
+opt-level = "z"
+lto = true
