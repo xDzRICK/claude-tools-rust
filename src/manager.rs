@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
 use std::os::windows::process::CommandExt;
@@ -42,7 +43,7 @@ pub fn privacy_env_value() -> Value {
 pub fn read_json(path: &Path) -> Result<Value, String> {
     let bytes = fs::read(path).map_err(|e| format!("{}: {}", path.display(), e))?;
     let slice = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) { &bytes[3..] } else { &bytes[..] };
-    let text = String::from_utf8_lossy(slice);
+    let text = std::str::from_utf8(slice).map_err(|e| format!("{}: {}", path.display(), e))?;
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Ok(Value::Object(Map::new()));
@@ -83,21 +84,15 @@ fn pathext() -> Vec<String> {
 }
 
 pub fn which(name: &str) -> Option<String> {
-    let path = std::env::var("PATH").unwrap_or_default();
-    let has_ext = Path::new(name).extension().is_some();
-    for dir in path.split(';').filter(|s| !s.is_empty()) {
-        let base = Path::new(dir).join(name);
-        if has_ext {
-            if base.is_file() {
-                return Some(base.to_string_lossy().into_owned());
-            }
-            continue;
-        }
-        if base.is_file() {
-            return Some(base.to_string_lossy().into_owned());
-        }
-        for ext in pathext() {
-            let candidate = Path::new(dir).join(format!("{}{}", name, ext));
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let names: Vec<String> = if Path::new(name).extension().is_some() {
+        vec![name.to_string()]
+    } else {
+        pathext().iter().map(|ext| format!("{}{}", name, ext)).collect()
+    };
+    for dir in std::env::split_paths(&path).filter(|d| !d.as_os_str().is_empty()) {
+        for name in &names {
+            let candidate = dir.join(name);
             if candidate.is_file() {
                 return Some(candidate.to_string_lossy().into_owned());
             }
@@ -133,7 +128,7 @@ pub fn get_machine_id() -> String {
 }
 
 pub fn is_default(profile: &Path) -> bool {
-    profile == home().join(".claude")
+    normalize(profile) == normalize(&home().join(".claude"))
 }
 
 fn normalize(path: &Path) -> String {
@@ -158,14 +153,16 @@ fn expand(raw: &str) -> PathBuf {
     PathBuf::from(text)
 }
 
-pub fn t3_instances() -> Map<String, Value> {
+pub fn t3_instances() -> Result<Map<String, Value>, String> {
     let path = settings_path();
     if !path.exists() {
-        return Map::new();
+        return Ok(Map::new());
     }
-    match read_json(&path) {
-        Ok(data) => data.get("providerInstances").and_then(|v| v.as_object()).cloned().unwrap_or_default(),
-        Err(_) => Map::new(),
+    let data = read_json(&path)?;
+    match data.get("providerInstances") {
+        None | Some(Value::Null) => Ok(Map::new()),
+        Some(Value::Object(instances)) => Ok(instances.clone()),
+        Some(_) => Err(format!("campo \"providerInstances\" inválido em {}", path.display())),
     }
 }
 
@@ -177,19 +174,19 @@ pub fn t3_home(entry: &Value) -> PathBuf {
     }
 }
 
-pub fn t3_names(profile: &Path) -> Vec<String> {
+pub fn t3_names(profile: &Path) -> Result<Vec<String>, String> {
     let target = normalize(profile);
-    t3_instances()
+    Ok(t3_instances()?
         .iter()
         .filter(|(_, entry)| {
             entry.get("driver").and_then(|d| d.as_str()) == Some("claudeAgent")
                 && normalize(&t3_home(entry)) == target
         })
         .map(|(key, _)| key.clone())
-        .collect()
+        .collect())
 }
 
-pub fn discover_profiles() -> Vec<PathBuf> {
+pub fn discover_profiles() -> Result<Vec<PathBuf>, String> {
     let mut found: Vec<PathBuf> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let add = |path: PathBuf, found: &mut Vec<PathBuf>, seen: &mut HashSet<String>| {
@@ -210,7 +207,7 @@ pub fn discover_profiles() -> Vec<PathBuf> {
             }
         }
     }
-    for entry in t3_instances().values() {
+    for entry in t3_instances()?.values() {
         if entry.get("driver").and_then(|d| d.as_str()) == Some("claudeAgent") {
             let candidate = t3_home(entry);
             if candidate.is_dir() {
@@ -219,19 +216,21 @@ pub fn discover_profiles() -> Vec<PathBuf> {
         }
     }
     found.sort_by(|a, b| normalize(a).cmp(&normalize(b)));
-    found
+    Ok(found)
 }
 
-pub fn isolated_env(profile: &Path) -> Vec<(String, String)> {
-    let mut env: Vec<(String, String)> = std::env::vars()
-        .filter(|(k, _)| !k.to_uppercase().starts_with("OTEL_") && k.to_uppercase() != "CLAUDE_CONFIG_DIR")
+pub fn isolated_env(profile: &Path) -> Vec<(OsString, OsString)> {
+    let mut env: Vec<(OsString, OsString)> = std::env::vars_os()
+        .filter(|(k, _)| {
+            let key = k.to_string_lossy().to_uppercase();
+            !key.starts_with("OTEL_") && key != "CLAUDE_CONFIG_DIR" && !PRIVACY.iter().any(|(name, _)| *name == key)
+        })
         .collect();
     if !is_default(profile) {
-        env.push(("CLAUDE_CONFIG_DIR".to_string(), profile.to_string_lossy().into_owned()));
+        env.push(("CLAUDE_CONFIG_DIR".into(), profile.as_os_str().to_os_string()));
     }
     for (k, v) in PRIVACY {
-        env.retain(|(key, _)| key != k);
-        env.push((k.to_string(), v.to_string()));
+        env.push((k.into(), v.into()));
     }
     env
 }
@@ -563,7 +562,7 @@ pub fn snapshot(profile: &Path) -> Result<Value, String> {
     }))
 }
 
-pub fn next_number() -> i64 {
+pub fn next_number() -> Result<i64, String> {
     let mut used = vec![0i64];
     if let Ok(entries) = fs::read_dir(home()) {
         for entry in entries.flatten() {
@@ -577,7 +576,7 @@ pub fn next_number() -> i64 {
             }
         }
     }
-    for key in t3_instances().keys() {
+    for key in t3_instances()?.keys() {
         if let Some(rest) = key.strip_prefix("claude-conta-") {
             if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
                 if let Ok(n) = rest.parse::<i64>() {
@@ -586,7 +585,7 @@ pub fn next_number() -> i64 {
             }
         }
     }
-    used.into_iter().max().unwrap_or(0) + 1
+    Ok(used.into_iter().max().unwrap_or(0) + 1)
 }
 
 pub fn register_t3(number: i64, profile: &Path) -> Result<String, String> {
@@ -644,18 +643,35 @@ pub fn auth_info(cli: &str, profile: &Path) -> Option<Value> {
 }
 
 pub fn create_profile() -> Result<(i64, PathBuf), String> {
-    let number = next_number();
+    let number = next_number()?;
     let profile = home().join(format!(".claude-conta{}", number));
     fs::create_dir(&profile).map_err(|e| e.to_string())?;
     apply_privacy(&profile)?;
     Ok((number, profile))
 }
 
-pub fn open_url(url: &str) {
-    let _ = Command::new("cmd")
-        .args(["/C", "start", "", url])
+pub fn open_url(url: &str) -> Result<(), String> {
+    use windows::core::{w, HSTRING};
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    if !url.starts_with("https://") {
+        return Err("Link de login inválido.".to_string());
+    }
+    let target = HSTRING::from(url);
+    let result = unsafe { ShellExecuteW(None, w!("open"), &target, None, None, SW_SHOWNORMAL) };
+    if result.0 as isize > 32 {
+        Ok(())
+    } else {
+        Err("Não consegui abrir o navegador. Use Copiar link.".to_string())
+    }
+}
+
+pub fn kill_tree(pid: u32) {
+    let _ = Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdin(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
-        .spawn();
+        .output();
 }
 
 pub fn copy_text(text: &str) -> Result<(), String> {

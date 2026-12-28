@@ -3,9 +3,9 @@ use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -13,6 +13,22 @@ use serde_json::{json, Map, Value};
 use crate::manager;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn guarded<F: FnOnce() -> Result<Value, String>>(work: F) -> Value {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+        Ok(Ok(data)) => json!({"ok": true, "data": data}),
+        Ok(Err(error)) => json!({"ok": false, "error": error}),
+        Err(_) => json!({"ok": false, "error": "Erro interno do programa. Tente de novo."}),
+    }
+}
+
+pub fn respond(state: &Arc<Mutex<ApiState>>, method: &str, args: &Value) -> Value {
+    guarded(|| dispatch(state, method, args))
+}
 
 fn ansi_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -49,12 +65,13 @@ struct JobInner {
 pub struct LoginJob {
     inner: Arc<Mutex<JobInner>>,
     stdin: Arc<Mutex<Option<ChildStdin>>>,
-    child: Arc<Mutex<Child>>,
+    _child: Arc<Mutex<Child>>,
+    pid: u32,
     handle: Mutex<Option<JoinHandle<()>>>,
 }
 
 pub struct ApiState {
-    job: Option<LoginJob>,
+    job: Option<Arc<LoginJob>>,
     marks: HashMap<String, Value>,
 }
 
@@ -81,7 +98,7 @@ fn read_stream<R: Read>(mut reader: R, inner: Arc<Mutex<JobInner>>) {
             Ok(0) | Err(_) => break,
             Ok(n) => {
                 let chunk = String::from_utf8_lossy(&buf[..n]);
-                let mut guard = inner.lock().unwrap();
+                let mut guard = lock(&inner);
                 guard.output.push_str(&chunk);
                 let stripped = ansi_re().replace_all(&guard.output, "").into_owned();
                 if let Some(m) = url_re().find(&stripped) {
@@ -94,7 +111,7 @@ fn read_stream<R: Read>(mut reader: R, inner: Arc<Mutex<JobInner>>) {
 
 fn finish(inner: &Arc<Mutex<JobInner>>, profile: &Path, number: i64, info: Value) {
     if let Err(e) = manager::apply_privacy(profile) {
-        let mut guard = inner.lock().unwrap();
+        let mut guard = lock(&inner);
         guard.error = Some(e);
         guard.stage = "failed".to_string();
         return;
@@ -102,7 +119,7 @@ fn finish(inner: &Arc<Mutex<JobInner>>, profile: &Path, number: i64, info: Value
     let ids = match manager::account_ids(profile) {
         Ok(v) => v,
         Err(e) => {
-            let mut guard = inner.lock().unwrap();
+            let mut guard = lock(&inner);
             guard.error = Some(e);
             guard.stage = "failed".to_string();
             return;
@@ -120,14 +137,14 @@ fn finish(inner: &Arc<Mutex<JobInner>>, profile: &Path, number: i64, info: Value
     });
     match manager::register_t3(number, profile) {
         Ok(key) => {
-            let mut guard = inner.lock().unwrap();
+            let mut guard = lock(&inner);
             let mut r = result;
             r["t3"] = json!(key);
             guard.result = Some(r);
             guard.stage = "done".to_string();
         }
         Err(e) => {
-            let mut guard = inner.lock().unwrap();
+            let mut guard = lock(&inner);
             guard.result = Some(result);
             guard.error = Some(format!("O login funcionou, mas o cadastro no T3 Code falhou: {}", e));
             guard.stage = "partial".to_string();
@@ -155,6 +172,7 @@ impl LoginJob {
                 return Err(e.to_string());
             }
         };
+        let pid = child.id();
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
         let stdin = child.stdin.take();
@@ -180,10 +198,10 @@ impl LoginJob {
             thread::spawn(move || {
                 read_stream(stdout, inner.clone());
                 {
-                    let _ = child.lock().unwrap().wait();
+                    let _ = lock(&child).wait();
                 }
                 let cancelled = {
-                    let mut guard = inner.lock().unwrap();
+                    let mut guard = lock(&inner);
                     if !guard.cancelled {
                         guard.stage = "finishing".to_string();
                     }
@@ -193,7 +211,7 @@ impl LoginJob {
                 match info {
                     None => {
                         discard(&profile);
-                        let mut guard = inner.lock().unwrap();
+                        let mut guard = lock(&inner);
                         guard.error = Some("O login não foi concluído. Nada foi criado nem cadastrado.".to_string());
                         guard.stage = if guard.cancelled { "cancelled".to_string() } else { "failed".to_string() };
                     }
@@ -204,17 +222,18 @@ impl LoginJob {
         Ok(LoginJob {
             inner,
             stdin: Arc::new(Mutex::new(stdin)),
-            child,
+            _child: child,
+            pid,
             handle: Mutex::new(Some(handle)),
         })
     }
 
     fn stage(&self) -> String {
-        self.inner.lock().unwrap().stage.clone()
+        lock(&self.inner).stage.clone()
     }
 
     fn send_code(&self, code: &str) -> Result<(), String> {
-        let mut guard = self.stdin.lock().unwrap();
+        let mut guard = lock(&self.stdin);
         let stdin = guard.as_mut().ok_or("sem entrada disponível")?;
         stdin.write_all(format!("{}\n", code).as_bytes()).map_err(|e| e.to_string())?;
         stdin.flush().map_err(|e| e.to_string())?;
@@ -223,20 +242,24 @@ impl LoginJob {
 
     fn cancel(&self) {
         {
-            let mut guard = self.inner.lock().unwrap();
+            let mut guard = lock(&self.inner);
             if guard.stage != "waiting" {
                 return;
             }
             guard.cancelled = true;
         }
-        let _ = self.child.lock().unwrap().kill();
-        if let Some(handle) = self.handle.lock().unwrap().take() {
-            let _ = handle.join();
+        manager::kill_tree(self.pid);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if lock(&self.handle).as_ref().map(|h| h.is_finished()).unwrap_or(true) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
         }
     }
 
     fn state(&self) -> Value {
-        let guard = self.inner.lock().unwrap();
+        let guard = lock(&self.inner);
         let text = ansi_re().replace_all(&guard.output, "").into_owned();
         let no_url = url_re().replace_all(&text, "").into_owned();
         let lines: Vec<&str> = no_url.lines().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
@@ -259,23 +282,24 @@ impl LoginJob {
     }
 }
 
-fn config_auto_clean() -> Vec<String> {
+fn config_auto_clean() -> Result<Vec<String>, String> {
     let path = config_path();
     if !path.exists() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    match manager::read_json(&path) {
-        Ok(data) => data
-            .get("autoClean")
-            .and_then(|v| v.as_array())
-            .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
-            .unwrap_or_default(),
-        Err(_) => Vec::new(),
-    }
+    Ok(manager::read_json(&path)?
+        .get("autoClean")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+        .unwrap_or_default())
+}
+
+fn current_job(state: &Arc<Mutex<ApiState>>) -> Option<Arc<LoginJob>> {
+    lock(state).job.clone()
 }
 
 fn find_profile(name: &str) -> Result<PathBuf, String> {
-    for profile in manager::discover_profiles() {
+    for profile in manager::discover_profiles()? {
         if profile.to_string_lossy() == name {
             return Ok(profile);
         }
@@ -283,7 +307,7 @@ fn find_profile(name: &str) -> Result<PathBuf, String> {
     Err("Perfil não encontrado. Atualize a lista.".to_string())
 }
 
-fn describe(profile: &Path, pids: &std::collections::HashSet<String>, auto: &[String]) -> Value {
+fn describe(profile: &Path, pids: &std::collections::HashSet<String>, auto: &[String]) -> Result<Value, String> {
     let mut folders: Map<String, Value> = Map::new();
     let mut loose = 0.0f64;
     if let Ok(entries) = std::fs::read_dir(profile) {
@@ -322,20 +346,20 @@ fn describe(profile: &Path, pids: &std::collections::HashSet<String>, auto: &[St
         counts.insert(name.to_string(), json!(manager::count_items(&profile.join(name))));
     }
 
-    json!({
+    Ok(json!({
         "path": profile.to_string_lossy(),
         "name": file_name(profile),
         "accountId": manager::generate_account_id(&file_name(profile)),
         "ids": ids,
         "privacy": privacy,
-        "t3": manager::t3_names(profile),
+        "t3": manager::t3_names(profile)?,
         "inUse": manager::in_use(profile, Some(pids)),
         "autoClean": auto.iter().any(|p| p == &profile.to_string_lossy()),
         "error": error,
         "size": cleanable + projects + plugins + other,
         "parts": {"projects": projects, "plugins": plugins, "cleanable": cleanable, "other": other},
         "counts": Value::Object(counts),
-    })
+    }))
 }
 
 fn arg_str(args: &Value, i: usize) -> Result<String, String> {
@@ -350,13 +374,14 @@ pub fn dispatch(state: &Arc<Mutex<ApiState>>, method: &str, args: &Value) -> Res
     match method {
         "load" => {
             let pids = manager::running_claude_pids();
-            let auto = config_auto_clean();
-            let profiles: Vec<Value> = manager::discover_profiles().iter().map(|p| describe(p, &pids, &auto)).collect();
+            let auto = config_auto_clean()?;
+            let profiles: Vec<Value> =
+                manager::discover_profiles()?.iter().map(|p| describe(p, &pids, &auto)).collect::<Result<_, _>>()?;
             Ok(json!({"machineId": manager::get_machine_id(), "profiles": profiles}))
         }
         "harden_all" => {
             let mut results = Vec::new();
-            for profile in manager::discover_profiles() {
+            for profile in manager::discover_profiles()? {
                 match manager::apply_privacy(&profile) {
                     Ok(changed) => results.push(json!({"name": file_name(&profile), "changed": changed, "error": null})),
                     Err(e) => results.push(json!({"name": file_name(&profile), "changed": false, "error": e})),
@@ -408,7 +433,7 @@ pub fn dispatch(state: &Arc<Mutex<ApiState>>, method: &str, args: &Value) -> Res
             let profile = find_profile(&arg_str(args, 0)?)?;
             let enabled = arg_bool(args, 1);
             let path = profile.to_string_lossy().into_owned();
-            let mut paths: Vec<String> = config_auto_clean().into_iter().filter(|p| p != &path).collect();
+            let mut paths: Vec<String> = config_auto_clean()?.into_iter().filter(|p| p != &path).collect();
             if enabled {
                 paths.push(path);
             }
@@ -419,7 +444,7 @@ pub fn dispatch(state: &Arc<Mutex<ApiState>>, method: &str, args: &Value) -> Res
             Ok(Value::Null)
         }
         "auto_clean" => {
-            let marked = config_auto_clean();
+            let marked = config_auto_clean()?;
             let mut removed_total = 0usize;
             let mut errors_total = 0usize;
             let mut skipped: Vec<String> = Vec::new();
@@ -427,7 +452,7 @@ pub fn dispatch(state: &Arc<Mutex<ApiState>>, method: &str, args: &Value) -> Res
                 return Ok(json!({"removed": 0, "errors": 0, "skipped": skipped}));
             }
             let pids = manager::running_claude_pids();
-            for profile in manager::discover_profiles() {
+            for profile in manager::discover_profiles()? {
                 if !marked.iter().any(|p| p == &profile.to_string_lossy()) {
                     continue;
                 }
@@ -445,12 +470,12 @@ pub fn dispatch(state: &Arc<Mutex<ApiState>>, method: &str, args: &Value) -> Res
             let name = arg_str(args, 0)?;
             let profile = find_profile(&name)?;
             let snap = manager::snapshot(&profile)?;
-            state.lock().unwrap().marks.insert(name, snap);
+            lock(&state).marks.insert(name, snap);
             Ok(Value::Null)
         }
         "compare" => {
             let name = arg_str(args, 0)?;
-            let before = state.lock().unwrap().marks.get(&name).cloned().ok_or("Marque o estado atual antes de comparar.")?;
+            let before = lock(&state).marks.get(&name).cloned().ok_or("Marque o estado atual antes de comparar.")?;
             let profile = find_profile(&name)?;
             Ok(json!({"before": before, "after": manager::snapshot(&profile)?}))
         }
@@ -474,7 +499,7 @@ pub fn dispatch(state: &Arc<Mutex<ApiState>>, method: &str, args: &Value) -> Res
             Ok(Value::Null)
         }
         "login_start" => {
-            let mut guard = state.lock().unwrap();
+            let mut guard = lock(&state);
             if let Some(job) = &guard.job {
                 let stage = job.stage();
                 if stage == "waiting" || stage == "finishing" {
@@ -482,20 +507,15 @@ pub fn dispatch(state: &Arc<Mutex<ApiState>>, method: &str, args: &Value) -> Res
                 }
             }
             let cli = manager::find_cli().ok_or("Claude Code não encontrado neste PC.")?;
-            guard.job = Some(LoginJob::new(&cli)?);
+            guard.job = Some(Arc::new(LoginJob::new(&cli)?));
             Ok(Value::Null)
         }
-        "login_state" => {
-            let guard = state.lock().unwrap();
-            let job = guard.job.as_ref().ok_or("Nenhum login em andamento.")?;
-            Ok(job.state())
-        }
+        "login_state" => Ok(current_job(state).ok_or("Nenhum login em andamento.")?.state()),
         "login_open" => {
-            let guard = state.lock().unwrap();
-            if let Some(job) = &guard.job {
-                let url = job.inner.lock().unwrap().url.clone();
+            if let Some(job) = current_job(state) {
+                let url = lock(&job.inner).url.clone();
                 if let Some(url) = url {
-                    manager::open_url(&url);
+                    manager::open_url(&url)?;
                 }
             }
             Ok(Value::Null)
@@ -506,18 +526,27 @@ pub fn dispatch(state: &Arc<Mutex<ApiState>>, method: &str, args: &Value) -> Res
             if code.is_empty() || code.contains('\n') {
                 return Err("Cole o código mostrado na página.".to_string());
             }
-            let guard = state.lock().unwrap();
-            let job = guard.job.as_ref().ok_or("Nenhum login em andamento.")?;
-            job.send_code(code)?;
+            current_job(state).ok_or("Nenhum login em andamento.")?.send_code(code)?;
             Ok(Value::Null)
         }
         "login_cancel" => {
-            let guard = state.lock().unwrap();
-            if let Some(job) = &guard.job {
+            if let Some(job) = current_job(state) {
                 job.cancel();
             }
             Ok(Value::Null)
         }
         _ => Err(format!("método desconhecido: {}", method)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn panico_vira_erro() {
+        let reply = guarded(|| panic!("teste"));
+        assert_eq!(reply["ok"], json!(false));
+        assert!(reply["error"].is_string());
     }
 }

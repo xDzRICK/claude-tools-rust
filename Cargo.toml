@@ -1,12 +1,12 @@
 [package]
 name = "claude-manager"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 
 [dependencies]
 wry = "0.58"
 tao = "0.38"
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 sha2 = "0.10"
 uuid = { version = "1", features = ["v4"] }
 winreg = "0.52"
@@ -22,6 +22,7 @@ features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ]
 
 [profile.release]

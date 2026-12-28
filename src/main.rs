@@ -16,9 +16,9 @@ use windows::core::w;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
 use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
-use wry::WebViewBuilder;
+use wry::{WebContext, WebViewBuilder};
 
-use api::{dispatch, ApiState};
+use api::{respond, ApiState};
 
 const INDEX_HTML: &str = include_str!("../assets/index.html");
 const ICON_BYTES: &[u8] = include_bytes!("../assets/icon.ico");
@@ -33,6 +33,14 @@ fn load_icon() -> Option<Icon> {
     let rgba = img.to_rgba8();
     let (width, height) = rgba.dimensions();
     Icon::from_rgba(rgba.into_raw(), width, height).ok()
+}
+
+fn webview_data_dir() -> std::path::PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Claude Manager")
+        .join("WebView2")
 }
 
 fn style_window(window: &Window) {
@@ -79,7 +87,8 @@ fn main() {
     let state = Arc::new(Mutex::new(ApiState::new()));
     let handler_state = state.clone();
 
-    let webview = WebViewBuilder::new()
+    let mut context = WebContext::new(Some(webview_data_dir()));
+    let webview = WebViewBuilder::new_with_web_context(&mut context)
         .with_background_color((0x14, 0x13, 0x12, 0xff))
         .with_html(INDEX_HTML)
         .with_initialization_script(INIT)
@@ -95,10 +104,7 @@ fn main() {
                 let id = parsed.get("id").cloned().unwrap_or(Value::Null);
                 let method = parsed.get("method").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 let args = parsed.get("args").cloned().unwrap_or_else(|| json!([]));
-                let payload = match dispatch(&state, &method, &args) {
-                    Ok(data) => json!({"ok": true, "data": data}),
-                    Err(error) => json!({"ok": false, "error": error}),
-                };
+                let payload = respond(&state, &method, &args);
                 let js = format!(
                     "window.__ipcResolve({},{});",
                     id,
@@ -120,7 +126,7 @@ fn main() {
                 let _ = webview.evaluate_script(&js);
             }
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
-                let _ = dispatch(&close_state, "login_cancel", &json!([]));
+                let _ = respond(&close_state, "login_cancel", &json!([]));
                 *control_flow = ControlFlow::Exit;
             }
             _ => {}
@@ -131,6 +137,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::api::{dispatch, ApiState};
+    use super::manager;
     use serde_json::{json, Value};
     use std::fs;
     use std::path::PathBuf;
@@ -208,6 +215,55 @@ mod tests {
 
         let bad = dispatch(&state, "clean", &json!(["C:/nao/existe", false, false]));
         assert!(bad.is_err());
+
+        let settings = home.join(".claude-b").join("settings.json");
+        let invalid = b"{\"nome\":\"caf\xe9\"}";
+        fs::write(&settings, invalid).unwrap();
+        let hard = call(&state, "harden_all", json!([]));
+        assert!(hard.as_array().unwrap().iter().any(|r| r["name"] == json!(".claude-b") && r["error"].is_string()));
+        assert_eq!(fs::read(&settings).unwrap(), invalid);
+
+        let t3 = home.join(".t3").join("userdata").join("settings.json");
+        fs::write(&t3, "{quebrado").unwrap();
+        assert!(dispatch(&state, "load", &json!([])).is_err());
+        assert!(dispatch(&state, "setup", &json!([])).is_err());
+        fs::write(&t3, "{}").unwrap();
+
+        let number = home.join("numero.json");
+        fs::write(&number, "{\"n\":0.30000000000000004,\"m\":2.2250738585072014e-308}").unwrap();
+        let data = manager::read_json(&number).unwrap();
+        assert_eq!(data["n"].as_f64(), Some(0.30000000000000004));
+
+        use std::os::windows::ffi::OsStringExt;
+        std::env::set_var("CTR_INVALIDA", std::ffi::OsString::from_wide(&[0xD800]));
+        let env = manager::isolated_env(&home.join(".claude-a"));
+        assert!(env.iter().any(|(k, _)| k == "CLAUDE_CONFIG_DIR"));
+        assert!(manager::is_default(&PathBuf::from(home.join(".CLAUDE"))));
+        assert!(manager::open_url("calc.exe").is_err());
+
+        let bin = home.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join("claude"), "#!/bin/sh\n").unwrap();
+        fs::write(bin.join("claude.cmd"), "@echo off\r\necho https://example.invalid/auth?a=1^&b=2\r\nping -n 30 127.0.0.1\r\n").unwrap();
+        let mut paths = vec![bin.clone()];
+        paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+        std::env::set_var("PATH", std::env::join_paths(paths).unwrap());
+        assert!(manager::find_cli().unwrap().to_lowercase().ends_with("claude.cmd"));
+        call(&state, "login_start", json!([]));
+        let mut login = Value::Null;
+        for _ in 0..50 {
+            login = call(&state, "login_state", json!([]));
+            if login["url"].is_string() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert_eq!(login["url"], json!("https://example.invalid/auth?a=1&b=2"));
+        let started = std::time::Instant::now();
+        call(&state, "login_cancel", json!([]));
+        assert!(started.elapsed().as_secs() < 5);
+        assert_eq!(call(&state, "login_state", json!([]))["stage"], json!("cancelled"));
+        assert!(!home.join(".claude-conta2").exists());
 
         fs::remove_dir_all(&home).ok();
     }
