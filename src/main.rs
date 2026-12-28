@@ -2,66 +2,38 @@
 
 mod api;
 mod manager;
+mod ui;
 
-use std::sync::{Arc, Mutex};
-use std::thread;
-
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use serde_json::{json, Value};
-use tao::dpi::LogicalSize;
-use tao::event::{Event, WindowEvent};
-use tao::event_loop::{ControlFlow, EventLoopBuilder};
-use tao::window::{Icon, Window, WindowBuilder};
-use windows::core::w;
-use windows::Win32::Foundation::HWND;
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
-use wry::{WebContext, WebViewBuilder};
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, IsIconic, LoadImageW, SendMessageW, SetForegroundWindow, ShowWindow, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_SHARED,
+    SW_RESTORE, WM_SETICON,
+};
 
-use api::{respond, ApiState};
-
-const INDEX_HTML: &str = include_str!("../assets/index.html");
-const ICON_BYTES: &[u8] = include_bytes!("../assets/icon.ico");
-const INIT: &str = "window.pywebview={_id:0,_cb:{},api:new Proxy({},{get:function(t,m){if(typeof m!=='string')return undefined;return function(){var a=Array.prototype.slice.call(arguments);return new Promise(function(res){var id=++window.pywebview._id;window.pywebview._cb[id]=res;window.ipc.postMessage(JSON.stringify({id:id,method:m,args:a}));});};}})};window.__ipcResolve=function(id,payload){var cb=window.pywebview._cb[id];if(cb){delete window.pywebview._cb[id];cb(payload);}};window.dispatchEvent(new Event('pywebviewready'));";
-
-enum UserEvent {
-    Eval(String),
+pub fn set_window_icon(raw: *mut core::ffi::c_void) {
+    unsafe {
+        let Ok(module) = GetModuleHandleW(None) else {
+            return;
+        };
+        for (kind, size) in [(ICON_SMALL, 16), (ICON_BIG, 32)] {
+            if let Ok(icon) = LoadImageW(Some(module.into()), PCWSTR(1 as *const u16), IMAGE_ICON, size, size, LR_SHARED) {
+                SendMessageW(HWND(raw), WM_SETICON, Some(WPARAM(kind as usize)), Some(LPARAM(icon.0 as isize)));
+            }
+        }
+    }
 }
 
-fn load_icon() -> Option<Icon> {
-    let img = image::load_from_memory_with_format(ICON_BYTES, image::ImageFormat::Ico).ok()?;
-    let rgba = img.to_rgba8();
-    let (width, height) = rgba.dimensions();
-    Icon::from_rgba(rgba.into_raw(), width, height).ok()
-}
-
-fn webview_data_dir() -> std::path::PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("Claude Manager")
-        .join("WebView2")
-}
-
-fn style_window(window: &Window) {
-    let raw = match window.window_handle() {
-        Ok(handle) => handle.as_raw(),
-        Err(_) => return,
-    };
-    let hwnd = match raw {
-        RawWindowHandle::Win32(h) => h.hwnd.get(),
-        _ => return,
-    };
-    let hwnd = HWND(hwnd as *mut core::ffi::c_void);
-    let attributes: [(i32, i32); 3] = [(20, 1), (35, 0x0012_1314), (36, 0x00E6_ECF1)];
-    for (attribute, value) in attributes {
-        unsafe {
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWINDOWATTRIBUTE(attribute),
-                &value as *const i32 as *const core::ffi::c_void,
-                4,
-            );
+fn show_existing() {
+    unsafe {
+        if let Ok(window) = FindWindowW(w!("WinUIDesktopWin32WindowClass"), w!("Claude Manager")) {
+            if IsIconic(window).as_bool() {
+                let _ = ShowWindow(window, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(window);
         }
     }
 }
@@ -69,69 +41,17 @@ fn style_window(window: &Window) {
 fn main() {
     unsafe {
         let _ = SetCurrentProcessExplicitAppUserModelID(w!("claude.tools.manager"));
-    }
-
-    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
-    let proxy = event_loop.create_proxy();
-
-    let window = WindowBuilder::new()
-        .with_title("Claude Manager")
-        .with_inner_size(LogicalSize::new(1180.0, 780.0))
-        .with_min_inner_size(LogicalSize::new(900.0, 620.0))
-        .with_window_icon(load_icon())
-        .build(&event_loop)
-        .expect("janela");
-
-    style_window(&window);
-
-    let state = Arc::new(Mutex::new(ApiState::new()));
-    let handler_state = state.clone();
-
-    let mut context = WebContext::new(Some(webview_data_dir()));
-    let webview = WebViewBuilder::new_with_web_context(&mut context)
-        .with_background_color((0x14, 0x13, 0x12, 0xff))
-        .with_html(INDEX_HTML)
-        .with_initialization_script(INIT)
-        .with_ipc_handler(move |request: wry::http::Request<String>| {
-            let body = request.body().clone();
-            let state = handler_state.clone();
-            let proxy = proxy.clone();
-            thread::spawn(move || {
-                let parsed: Value = match serde_json::from_str(&body) {
-                    Ok(v) => v,
-                    Err(_) => return,
-                };
-                let id = parsed.get("id").cloned().unwrap_or(Value::Null);
-                let method = parsed.get("method").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let args = parsed.get("args").cloned().unwrap_or_else(|| json!([]));
-                let payload = respond(&state, &method, &args);
-                let js = format!(
-                    "window.__ipcResolve({},{});",
-                    id,
-                    serde_json::to_string(&payload).unwrap_or_else(|_| "null".to_string())
-                );
-                let _ = proxy.send_event(UserEvent::Eval(js));
-            });
-        })
-        .build(&window)
-        .expect("webview");
-
-    let close_state = state.clone();
-
-    event_loop.run(move |event, _, control_flow| {
-        *control_flow = ControlFlow::Wait;
-        let _ = &window;
-        match event {
-            Event::UserEvent(UserEvent::Eval(js)) => {
-                let _ = webview.evaluate_script(&js);
-            }
-            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
-                let _ = respond(&close_state, "login_cancel", &json!([]));
-                *control_flow = ControlFlow::Exit;
-            }
-            _ => {}
+        let instance = CreateMutexW(None, false, w!("Local\\ClaudeManagerRust"));
+        if instance.is_ok() && GetLastError() == ERROR_ALREADY_EXISTS {
+            show_existing();
+            return;
         }
-    });
+    }
+    let result = windows_reactor::App::run_component::<ui::Ui>(());
+    let _ = api::respond(ui::api_state(), "login_cancel", &serde_json::json!([]));
+    if result.is_err() {
+        std::process::exit(1);
+    }
 }
 
 #[cfg(test)]
