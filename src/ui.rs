@@ -70,12 +70,17 @@ enum Tab {
     Clean,
     Compare,
     Vault,
+    Chats,
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Ask {
+pub enum Ask {
     Clean,
     Setup,
+    DeleteChat,
+    RestoreCopy,
+    DeleteCopy,
+    Desktop,
 }
 
 #[derive(Clone)]
@@ -88,6 +93,14 @@ pub enum Msg {
     ShowClean,
     ShowCompare,
     ShowVault,
+    ShowChats,
+    Chats(Reply),
+    Deep(bool),
+    KeepCopy(bool),
+    Ask(Ask, Value),
+    MoreChats,
+    Done(&'static str, Reply, Reply),
+    DesktopDone(Reply),
     PasswordNew,
     PasswordMade(Reply),
     Field(usize, String),
@@ -101,7 +114,7 @@ pub enum Msg {
     RemovePassword,
     LockOnClose(bool),
     VaultDone(&'static str, Reply, Reply),
-    Simulated(Reply),
+    Simulated(Reply, Reply),
     Projects(bool),
     Rotate(bool),
     AskClean,
@@ -162,6 +175,13 @@ pub struct Ui {
     fields: [String; 3],
     generated: Option<String>,
     waiting: Option<&'static str>,
+    deep: bool,
+    keep_copy: bool,
+    copies: Vec<Value>,
+    chats: Option<Vec<Value>>,
+    chats_shown: usize,
+    target: Value,
+    desktop: bool,
 }
 
 fn plural(n: usize, one: &str, many: &str) -> String {
@@ -254,6 +274,18 @@ fn button(text: &str, enabled: bool, click: Callback<()>) -> Button {
     Button::new().is_enabled(enabled).on_click(click).automation_name(text).content(text)
 }
 
+fn line_item(texts: Vec<View>, buttons: Vec<View>) -> View {
+    Border::new()
+        .border_brush(LINE)
+        .border_thickness(Thickness::new(0.0, 1.0, 0.0, 0.0))
+        .padding(Thickness::xy(0.0, 7.0))
+        .content(Grid::new().columns([GridLength::STAR, GridLength::Auto]).column_spacing(14.0).children((
+            StackPanel::new().vertical_alignment(VerticalAlignment::Center).children(texts),
+            row(buttons).grid_column(1).vertical_alignment(VerticalAlignment::Center),
+        )))
+        .into()
+}
+
 fn primary(text: &str, enabled: bool, click: Callback<()>) -> Button {
     button(text, enabled, click)
         .style(ButtonStyle::Accent)
@@ -292,6 +324,7 @@ impl Ui {
             Ok(data) => {
                 self.profiles = data["profiles"].as_array().cloned().unwrap_or_default();
                 self.machine_id = string(&data["machineId"]);
+                self.desktop = data["desktop"] == json!(true);
                 if self.current().is_none() {
                     self.selected = self.profiles.first().map(|p| string(&p["path"]));
                 }
@@ -308,10 +341,13 @@ impl Ui {
     fn simulate(&mut self, context: &ComponentContext<Self>) {
         self.items = None;
         self.result = None;
-        let (Some(path), projects) = (self.selected.clone(), self.projects) else {
+        let (Some(path), projects, deep) = (self.selected.clone(), self.projects, self.deep) else {
             return;
         };
-        self.work(context, move || Msg::Simulated(call("simulate", json!([path, projects]))));
+        self.work(context, move || {
+            let items = call("simulate", json!([path, projects, deep]));
+            Msg::Simulated(items, call("copies", json!([path])))
+        });
     }
 
     fn open_tab(&mut self, tab: Tab, context: &ComponentContext<Self>) {
@@ -325,6 +361,71 @@ impl Ui {
         if tab == Tab::Clean {
             self.simulate(context);
         }
+        if tab == Tab::Chats {
+            self.chats = None;
+            self.chats_shown = 40;
+            if let Some(path) = self.selected.clone() {
+                self.work(context, move || Msg::Chats(call("conversations", json!([path]))));
+            }
+        }
+    }
+
+    fn copies_section(&self, profile: &Value, idle: bool, context: &ViewContext<Self>) -> Vec<View> {
+        if self.copies.is_empty() {
+            return Vec::new();
+        }
+        let mut body: Vec<View> = vec![
+            heading("Cópias guardadas").margin(Thickness::new(0.0, 26.0, 0.0, 0.0)).into(),
+            muted("Restaurar devolve os arquivos apagados e o .claude.json daquele momento. Enquanto a cópia existir, os dados continuam no PC.").into(),
+        ];
+        if self.copies.iter().any(|c| c["encrypted"] == json!(true)) {
+            body.push(muted("As cópias criptografadas pedem a senha da conta para restaurar.").into());
+            if profile["protected"] == json!(true) {
+                body.push(self.password_field(0, "Senha da conta", idle, context));
+            }
+        }
+        for copy in &self.copies {
+            let when = string(&copy["when"]);
+            let kind = if copy["encrypted"] == json!(true) { "criptografada" } else { "sem senha" };
+            body.push(line_item(
+                vec![label(&when).into(), muted(format!("{}, {}", small(copy["size"].as_f64().unwrap_or(0.0)), kind)).font_size(12.5).into()],
+                vec![
+                    button("Restaurar", idle, context.message(Msg::Ask(Ask::RestoreCopy, copy.clone()))).automation_name(format!("Restaurar {}", when)).into(),
+                    danger("Apagar", idle, context.message(Msg::Ask(Ask::DeleteCopy, copy.clone()))).automation_name(format!("Apagar cópia {}", when)).into(),
+                ],
+            ));
+        }
+        body
+    }
+
+    fn chats_page(&self, idle: bool, context: &ViewContext<Self>) -> View {
+        let Some(chats) = &self.chats else {
+            return muted("Lendo as conversas").into();
+        };
+        if chats.is_empty() {
+            return alert("Nenhuma conversa guardada nesta conta.", GOOD_BG, GOOD);
+        }
+        let mut body: Vec<View> = vec![
+            heading(plural(chats.len(), "conversa", "conversas")).into(),
+            muted("Apague só as que quiser. Junto vão o histórico de arquivos e as tarefas daquela conversa. As conversas guardadas pelo T3 Code não mudam.").into(),
+        ];
+        for chat in chats.iter().take(self.chats_shown) {
+            let title = string(&chat["title"]);
+            let detail = format!("{}, {}, {}", string(&chat["when"]), small(chat["size"].as_f64().unwrap_or(0.0)), self.secret(string(&chat["folder"])));
+            body.push(line_item(
+                vec![
+                    label(self.secret(title.clone())).into(),
+                    muted(detail).font_size(12.0).text_wrapping(TextWrapping::NoWrap).text_trimming(TextTrimming::CharacterEllipsis).into(),
+                ],
+                vec![danger("Apagar", idle, context.message(Msg::Ask(Ask::DeleteChat, chat.clone())))
+                    .automation_name(if self.masked { "Apagar conversa".to_string() } else { format!("Apagar conversa {}", title) })
+                    .into()],
+            ));
+        }
+        if chats.len() > self.chats_shown {
+            body.push(button("Mostrar mais", idle, context.message(Msg::MoreChats)).into());
+        }
+        stack(body).into()
     }
 
     fn is_locked(&self) -> bool {
@@ -468,6 +569,10 @@ impl Ui {
             );
         }
         let wide = HorizontalAlignment::Stretch;
+        let mut bottom: Vec<View> = Vec::new();
+        if self.desktop {
+            bottom.push(button("Limpar Claude Desktop", idle, context.message(Msg::Ask(Ask::Desktop, Value::Null))).horizontal_alignment(wide).into());
+        }
         Border::new()
             .background(SIDE)
             .border_brush(LINE)
@@ -481,11 +586,12 @@ impl Ui {
                         button("Trancar todas", idle, context.message(Msg::LockAll)).horizontal_alignment(wide).into(),
                     ]),
                     ScrollViewer::new().grid_row(1).content(StackPanel::new().spacing(4.0).margin(Thickness::new(0.0, 0.0, 14.0, 0.0)).children(list)),
-                    stack(vec![
-                        button("Criar perfil sem login", idle, context.message(Msg::AskSetup)).horizontal_alignment(wide).into(),
-                        muted("Machine ID do PC").font_size(12.5).into(),
-                        mono(self.secret(self.machine_id.clone())).font_size(11.0).into(),
-                    ])
+                    stack({
+                        bottom.push(button("Criar perfil sem login", idle, context.message(Msg::AskSetup)).horizontal_alignment(wide).into());
+                        bottom.push(muted("Machine ID do PC").font_size(12.5).into());
+                        bottom.push(mono(self.secret(self.machine_id.clone())).font_size(11.0).into());
+                        bottom
+                    })
                     .grid_row(2),
                 )),
             )
@@ -677,6 +783,23 @@ impl Ui {
                 .content(label("Também trocar os IDs locais (pode exigir novo login)"))
                 .into(),
         );
+        for (name, on, message) in [
+            ("Limpeza profunda (logs, histórico, estatísticas, cópias antigas e nomes de projetos)", self.deep, Msg::Deep as fn(bool) -> Msg),
+            ("Guardar uma cópia antes de apagar", self.keep_copy, Msg::KeepCopy as fn(bool) -> Msg),
+        ] {
+            body.push(
+                CheckBox::new()
+                    .is_checked(on)
+                    .is_enabled(idle)
+                    .automation_name(name)
+                    .on_is_checked_changed(context.callback(move |on: Option<bool>| message(on.unwrap_or(false))))
+                    .content(label(name))
+                    .into(),
+            );
+        }
+        if self.deep {
+            body.push(muted("O login, as skills e os plugins instalados ficam. Projetos com servidores MCP próprios também ficam na lista, para não perder a configuração.").font_size(12.5).into());
+        }
         match &self.items {
             None => body.push(muted("Calculando").into()),
             Some(items) if items.is_empty() => body.push(alert("Este perfil já está limpo.", GOOD_BG, GOOD)),
@@ -705,6 +828,7 @@ impl Ui {
                 body.push(danger(&text, idle, context.message(Msg::AskClean)).into());
             }
         }
+        body.extend(self.copies_section(profile, idle, context));
         body.push(heading("Limpeza automática").margin(Thickness::new(0.0, 26.0, 0.0, 0.0)).into());
         body.push(muted("Apaga os dados locais deste perfil sempre que o Claude Manager abrir, sem perguntar e sem cópia. Não apaga conversas, não troca IDs e pula o perfil se o Claude estiver aberto nele.").into());
         body.push(
@@ -912,6 +1036,7 @@ impl Ui {
                 tab(Tab::Overview, "Visão geral", Msg::ShowOverview),
                 tab(Tab::Clean, "Limpeza", Msg::ShowClean),
                 tab(Tab::Compare, "Comparar", Msg::ShowCompare),
+                tab(Tab::Chats, "Conversas", Msg::ShowChats),
                 tab(Tab::Vault, "Senha", Msg::ShowVault),
             ])
             .margin(Thickness::new(0.0, 6.0, 0.0, 10.0))
@@ -922,6 +1047,7 @@ impl Ui {
             Tab::Clean => self.cleaning(profile, idle, context),
             Tab::Compare => self.comparing(profile, idle, context),
             Tab::Vault => self.vault_page(profile, idle, context),
+            Tab::Chats => self.chats_page(idle, context),
         });
         stack(body).into()
     }
@@ -933,14 +1059,35 @@ impl Ui {
                 "Cria uma pasta nova já protegida e mostra os dados para cadastrar à mão no T3 Code.".to_string(),
                 "Criar perfil",
             ),
+            Ask::DeleteChat => (
+                "Apagar esta conversa?".to_string(),
+                format!("{}\n\nNão há cópia e não dá para desfazer.", self.secret(string(&self.target["title"]))),
+                "Apagar conversa",
+            ),
+            Ask::RestoreCopy => (
+                "Restaurar esta cópia?".to_string(),
+                format!("Cópia de {}. Os arquivos atuais com o mesmo nome serão trocados pelos da cópia.", string(&self.target["when"])),
+                "Restaurar cópia",
+            ),
+            Ask::DeleteCopy => (
+                "Apagar esta cópia?".to_string(),
+                format!("Cópia de {}. Depois disso não dá mais para restaurar.", string(&self.target["when"])),
+                "Apagar cópia",
+            ),
+            Ask::Desktop => (
+                "Limpar o Claude Desktop?".to_string(),
+                "Apaga o login salvo no config.json, a última conta, o histórico de uso, os logs e os relatórios de erro. Pode ser preciso entrar de novo. Não há cópia. Feche o Claude Desktop antes.".to_string(),
+                "Limpar agora",
+            ),
             Ask::Clean => {
                 let total = self.items.as_ref().map_or(0, |i| i.len());
                 let name = self.current().map(|p| string(&p["name"])).unwrap_or_default();
-                let mut text = if self.projects {
-                    "As conversas deste perfil também serão apagadas. Não há cópia e não dá para desfazer.".to_string()
+                let mut text = if self.projects { "As conversas deste perfil também serão apagadas." } else { "As conversas continuam." }.to_string();
+                text.push_str(if self.keep_copy {
+                    " Uma cópia fica guardada neste PC e dá para restaurar."
                 } else {
-                    "Não há cópia e não dá para desfazer. As conversas continuam.".to_string()
-                };
+                    " Não há cópia e não dá para desfazer."
+                });
                 if self.rotate {
                     text.push_str("\n\nOs IDs locais também serão trocados e os dados da conta apagados do .claude.json. Pode ser preciso entrar de novo. O .claude.json ganha uma cópia antes.");
                 }
@@ -997,6 +1144,13 @@ impl Component for Ui {
             fields: Default::default(),
             generated: None,
             waiting: None,
+            deep: false,
+            keep_copy: false,
+            copies: Vec::new(),
+            chats: None,
+            chats_shown: 40,
+            target: Value::Null,
+            desktop: false,
         }
     }
 
@@ -1073,7 +1227,7 @@ impl Component for Ui {
                         if let Some(path) = self.selected.clone().filter(|_| self.is_locked()) {
                             self.marked.remove(&path);
                         }
-                        if self.tab == Tab::Clean {
+                        if matches!(self.tab, Tab::Clean | Tab::Chats) {
                             self.tab = Tab::Overview;
                         }
                         match shown(&warning) {
@@ -1097,7 +1251,7 @@ impl Component for Ui {
                 self.items = None;
                 self.result = None;
                 self.marked.clear();
-                if self.tab == Tab::Clean {
+                if matches!(self.tab, Tab::Clean | Tab::Chats) {
                     self.tab = Tab::Overview;
                 }
                 match reply {
@@ -1125,8 +1279,60 @@ impl Component for Ui {
                     });
                 }
             }
-            Msg::Simulated(reply) => {
+            Msg::ShowChats => self.open_tab(Tab::Chats, context),
+            Msg::Chats(reply) => {
                 self.busy = false;
+                match reply {
+                    Ok(chats) => self.chats = Some(chats.as_array().cloned().unwrap_or_default()),
+                    Err(e) => {
+                        self.chats = Some(Vec::new());
+                        self.notify(e, true, context);
+                    }
+                }
+            }
+            Msg::MoreChats => self.chats_shown += 100,
+            Msg::Deep(on) => {
+                if on != self.deep {
+                    self.deep = on;
+                    self.simulate(context);
+                }
+            }
+            Msg::KeepCopy(on) => self.keep_copy = on,
+            Msg::Ask(ask, target) => {
+                self.ask = ask;
+                self.target = target;
+                self.asking = true;
+            }
+            Msg::Done(done, reply, loaded) => {
+                self.apply(loaded, context);
+                match reply {
+                    Ok(_) => {
+                        self.notify(done, false, context);
+                        self.open_tab(self.tab, context);
+                    }
+                    Err(e) => self.notify(e, true, context),
+                }
+            }
+            Msg::DesktopDone(reply) => {
+                self.busy = false;
+                match reply {
+                    Ok(data) => {
+                        let errors = count(&data["errors"]);
+                        let mut text = format!("Claude Desktop: {}", plural(count(&data["removed"]), "item apagado", "itens apagados"));
+                        if data["signedOut"] == json!(true) {
+                            text.push_str(", login salvo removido");
+                        }
+                        if errors > 0 {
+                            text.push_str(&format!(", {}", plural(errors, "erro", "erros")));
+                        }
+                        self.notify(text, errors > 0, context);
+                    }
+                    Err(e) => self.notify(e, true, context),
+                }
+            }
+            Msg::Simulated(reply, copies) => {
+                self.busy = false;
+                self.copies = copies.ok().and_then(|c| c.as_array().cloned()).unwrap_or_default();
                 match reply {
                     Ok(items) => self.items = Some(items.as_array().cloned().unwrap_or_default()),
                     Err(e) => self.notify(e, true, context),
@@ -1158,12 +1364,24 @@ impl Component for Ui {
                         let Some(path) = self.selected.clone() else {
                             return;
                         };
-                        let (projects, rotate) = (self.projects, self.rotate);
+                        let (projects, rotate, deep, copy) = (self.projects, self.rotate, self.deep, self.keep_copy);
                         self.work(context, move || {
-                            let cleaned = call("clean", json!([path, projects, rotate]));
+                            let cleaned = call("clean", json!([path, projects, rotate, deep, copy]));
                             Msg::Cleaned(cleaned, call("load", json!([])))
                         });
                     }
+                    Ask::DeleteChat | Ask::RestoreCopy | Ask::DeleteCopy => {
+                        let (done, method, args) = match self.ask {
+                            Ask::DeleteChat => ("Conversa apagada", "delete_conversation", json!([self.selected, self.target["folder"], self.target["id"]])),
+                            Ask::RestoreCopy => ("Cópia restaurada", "restore_copy", json!([self.selected, self.target["id"], self.fields[0]])),
+                            _ => ("Cópia apagada", "delete_copy", json!([self.selected, self.target["id"]])),
+                        };
+                        self.work(context, move || {
+                            let reply = call(method, args);
+                            Msg::Done(done, reply, call("load", json!([])))
+                        });
+                    }
+                    Ask::Desktop => self.work(context, || Msg::DesktopDone(call("clean_desktop", json!([])))),
                     Ask::Setup => self.work(context, || {
                         let created = call("setup", json!([]));
                         Msg::SetupDone(created, call("load", json!([])))

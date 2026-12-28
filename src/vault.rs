@@ -13,7 +13,7 @@ use crypto_box::{PublicKey, SecretKey};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::manager;
+use crate::{extra, manager};
 
 const MAGIC: &[u8; 8] = b"CMCOFRE1";
 const CHUNK: usize = 1 << 20;
@@ -305,6 +305,21 @@ impl<R: Read> Read for Opener<R> {
     }
 }
 
+pub fn is_link(path: &Path) -> Result<bool, String> {
+    fs::symlink_metadata(path).map(|m| m.file_attributes() & REPARSE != 0).map_err(|e| e.to_string())
+}
+
+pub fn seal_folder(name: &str, source: &Path, target: &Path) -> Result<(), String> {
+    let partial = target.with_extension("parcial");
+    pack(source, &partial, &read_meta(name)?).and_then(|_| fs::rename(&partial, target).map_err(|e| e.to_string())).inspect_err(|_| {
+        let _ = fs::remove_file(&partial);
+    })
+}
+
+pub fn open_folder(name: &str, password: &str, file: &Path, target: &Path) -> Result<(), String> {
+    unpack(file, &open_secret(&read_meta(name)?, password)?, target)
+}
+
 fn inventory(directory: &Path) -> Result<(u64, u64), String> {
     let (mut files, mut bytes) = (0, 0);
     for entry in walkdir::WalkDir::new(directory) {
@@ -356,9 +371,9 @@ fn pack(source: &Path, target: &Path, meta: &Value) -> Result<(), String> {
     Ok(())
 }
 
-fn unpack(name: &str, secret: &SecretKey, target: &Path) -> Result<(), String> {
+fn unpack(source: &Path, secret: &SecretKey, target: &Path) -> Result<(), String> {
     let fail = |e: io::Error| format!("Não consegui abrir o cofre: {}. Ele continua guardado.", e);
-    let mut file = BufReader::new(File::open(vault_file(name)).map_err(fail)?);
+    let mut file = BufReader::new(File::open(source).map_err(fail)?);
     let (_, sealed) = read_header(&mut file)?;
     let key: [u8; 32] = secret.unseal(&sealed).ok().and_then(|k| k.try_into().ok()).ok_or("Esta senha não abre este cofre.")?;
     let mut archive = tar::Archive::new(Opener::new(file, &key));
@@ -449,6 +464,9 @@ pub fn remove_password(name: &str, password: &str) -> Result<(), String> {
     if is_locked(name) {
         return Err("Abra a conta antes de tirar a senha.".to_string());
     }
+    if extra::has_sealed_copies(name) {
+        return Err("Esta conta tem cópias criptografadas com a senha. Apague as cópias na aba Limpeza antes de tirar a senha.".to_string());
+    }
     open_secret(&read_meta(name)?, password)?;
     fs::remove_file(part(name, "chave")).map_err(|e| e.to_string())
 }
@@ -482,6 +500,7 @@ pub fn lock(profile: &Path) -> Result<Option<String>, String> {
     if staging.exists() {
         return Err("Uma operação anterior não terminou. Feche e abra o programa.".to_string());
     }
+    extra::seal_copies(&name).map_err(|e| format!("Não consegui proteger as cópias desta conta: {}. A conta continua aberta.", e))?;
     let mut warning = None;
     match set_t3(&name, None) {
         Ok(keys) => meta["t3"] = json!(keys),
@@ -529,7 +548,7 @@ pub fn unlock(name: &str, password: &str) -> Result<Option<String>, String> {
     if opening.exists() {
         manager::remove_item(&opening).map_err(|e| e.to_string())?;
     }
-    if let Err(e) = unpack(name, &secret, &opening) {
+    if let Err(e) = unpack(&vault_file(name), &secret, &opening) {
         let _ = manager::remove_item(&opening);
         return Err(e);
     }

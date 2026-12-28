@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
-use crate::{manager, vault};
+use crate::{extra, manager, vault};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -372,6 +372,14 @@ fn arg_bool(args: &Value, i: usize) -> bool {
     args.get(i).and_then(|v| v.as_bool()).unwrap_or(false)
 }
 
+fn clean_list(profile: &Path, projects: bool, deep: bool) -> Vec<PathBuf> {
+    let mut targets = manager::clean_targets(profile, projects);
+    if deep {
+        targets.extend(extra::deep_targets(profile));
+    }
+    targets
+}
+
 pub fn dispatch(state: &Arc<Mutex<ApiState>>, method: &str, args: &Value) -> Result<Value, String> {
     match method {
         "load" => {
@@ -383,8 +391,16 @@ pub fn dispatch(state: &Arc<Mutex<ApiState>>, method: &str, args: &Value) -> Res
                 profiles.push(json!({"path": manager::home().join(&name).to_string_lossy(), "name": name, "locked": true}));
             }
             profiles.sort_by_key(|p| p["name"].as_str().unwrap_or_default().to_lowercase());
-            Ok(json!({"machineId": manager::get_machine_id(), "profiles": profiles}))
+            Ok(json!({"machineId": manager::get_machine_id(), "profiles": profiles, "desktop": extra::has_desktop()}))
         }
+        "copies" => Ok(json!(extra::list_copies(&find_profile(&arg_str(args, 0)?)?))),
+        "restore_copy" => extra::restore_copy(&find_profile(&arg_str(args, 0)?)?, &arg_str(args, 1)?, &arg_str(args, 2)?).map(|_| Value::Null),
+        "delete_copy" => extra::delete_copy(&find_profile(&arg_str(args, 0)?)?, &arg_str(args, 1)?).map(|_| Value::Null),
+        "conversations" => Ok(json!(extra::conversations(&find_profile(&arg_str(args, 0)?)?))),
+        "delete_conversation" => {
+            extra::delete_conversation(&find_profile(&arg_str(args, 0)?)?, &arg_str(args, 1)?, &arg_str(args, 2)?).map(|_| Value::Null)
+        }
+        "clean_desktop" => extra::clean_desktop(),
         "password_new" => Ok(json!(vault::generate_password())),
         "copy_secret" => manager::copy_secret(&arg_str(args, 0)?).map(|_| Value::Null),
         "protect" => vault::protect(&find_profile(&arg_str(args, 0)?)?, &arg_str(args, 1)?, &arg_str(args, 2)?).map(|_| Value::Null),
@@ -422,13 +438,19 @@ pub fn dispatch(state: &Arc<Mutex<ApiState>>, method: &str, args: &Value) -> Res
             let profile = find_profile(&arg_str(args, 0)?)?;
             let projects = arg_bool(args, 1);
             let mut items = Vec::new();
-            for item in manager::clean_targets(&profile, projects) {
+            for item in clean_list(&profile, projects, arg_bool(args, 2)) {
                 let size = if item.is_dir() {
                     manager::size_mb(&item)
                 } else {
                     std::fs::metadata(&item).map(|m| m.len() as f64 / (1024.0 * 1024.0)).unwrap_or(0.0)
                 };
                 items.push(json!({"path": rel(&profile, &item), "size": size}));
+            }
+            if arg_bool(args, 2) {
+                let names = extra::project_names(&profile)?;
+                if names > 0 {
+                    items.push(json!({"path": format!(".claude.json: {} nomes de projetos", names), "size": 0.0}));
+                }
             }
             Ok(json!(items))
         }
@@ -438,7 +460,17 @@ pub fn dispatch(state: &Arc<Mutex<ApiState>>, method: &str, args: &Value) -> Res
             let rotate_ids = arg_bool(args, 2);
             manager::require_closed(&profile)?;
             let before = manager::snapshot(&profile)?;
-            let (removed, mut errors) = manager::clean_native(&profile, projects);
+            let deep = arg_bool(args, 3);
+            let targets = clean_list(&profile, projects, deep);
+            if arg_bool(args, 4) {
+                extra::make_copy(&profile, &targets)?;
+            }
+            let (removed, mut errors) = manager::remove_all(targets);
+            if deep {
+                if let Err(e) = extra::forget_projects(&profile) {
+                    errors.push((None, format!("nomes de projetos, {}", e)));
+                }
+            }
             if rotate_ids {
                 if let Err(e) = manager::rotate_machine_ids(&profile) {
                     errors.push((None, e));
@@ -448,7 +480,7 @@ pub fn dispatch(state: &Arc<Mutex<ApiState>>, method: &str, args: &Value) -> Res
                 .iter()
                 .map(|(item, exc)| match item {
                     Some(p) => format!("{}: {}", rel(&profile, p), exc),
-                    None => format!("IDs: {}", exc),
+                    None => format!(".claude.json: {}", exc),
                 })
                 .collect();
             Ok(json!({

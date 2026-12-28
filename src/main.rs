@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod api;
+mod extra;
 mod manager;
 mod ui;
 mod vault;
@@ -53,6 +54,7 @@ fn main() {
         }
     }
     vault::recover();
+    extra::recover();
     let result = windows_reactor::App::run_component::<ui::Ui>(());
     let _ = api::respond(ui::api_state(), "login_cancel", &serde_json::json!([]));
     let _ = vault::lock_many(true);
@@ -194,6 +196,7 @@ mod tests {
         assert!(!home.join(".claude-conta2").exists());
 
         super::vault::tests::run(&home);
+        super::extra::tests::run(&home);
         fs::remove_dir_all(&home).ok();
     }
 }

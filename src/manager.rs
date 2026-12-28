@@ -240,7 +240,7 @@ pub fn isolated_env(profile: &Path) -> Vec<(OsString, OsString)> {
     env
 }
 
-fn claude_json_path(profile: &Path) -> PathBuf {
+pub fn claude_json_path(profile: &Path) -> PathBuf {
     if is_default(profile) {
         home().join(".claude.json")
     } else {
@@ -511,7 +511,7 @@ pub fn clean_targets(profile: &Path, projects: bool) -> Vec<PathBuf> {
     targets
 }
 
-fn clear_readonly(path: &Path) {
+pub fn clear_readonly(path: &Path) {
     if let Ok(meta) = fs::symlink_metadata(path) {
         let mut perms = meta.permissions();
         if perms.readonly() {
@@ -539,9 +539,13 @@ pub fn remove_item(path: &Path) -> std::io::Result<()> {
 }
 
 pub fn clean_native(profile: &Path, projects: bool) -> (Vec<PathBuf>, Vec<(Option<PathBuf>, String)>) {
+    remove_all(clean_targets(profile, projects))
+}
+
+pub fn remove_all(targets: Vec<PathBuf>) -> (Vec<PathBuf>, Vec<(Option<PathBuf>, String)>) {
     let mut removed = Vec::new();
     let mut errors = Vec::new();
-    for item in clean_targets(profile, projects) {
+    for item in targets {
         match remove_item(&item) {
             Ok(()) => removed.push(item),
             Err(e) => errors.push((Some(item), e.to_string())),
