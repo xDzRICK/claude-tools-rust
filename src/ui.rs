@@ -69,6 +69,7 @@ enum Tab {
     Overview,
     Clean,
     Compare,
+    Vault,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -86,6 +87,20 @@ pub enum Msg {
     ShowOverview,
     ShowClean,
     ShowCompare,
+    ShowVault,
+    PasswordNew,
+    PasswordMade(Reply),
+    Field(usize, String),
+    CopySecret(String),
+    Protect,
+    Lock,
+    LockAll,
+    LockedAll(Reply, Reply),
+    Unlock,
+    ChangePassword,
+    RemovePassword,
+    LockOnClose(bool),
+    VaultDone(&'static str, Reply, Reply),
     Simulated(Reply),
     Projects(bool),
     Rotate(bool),
@@ -144,6 +159,9 @@ pub struct Ui {
     login: Option<Value>,
     code: String,
     poll: Option<ComponentTimer>,
+    fields: [String; 3],
+    generated: Option<String>,
+    waiting: Option<&'static str>,
 }
 
 fn plural(n: usize, one: &str, many: &str) -> String {
@@ -268,6 +286,7 @@ impl Ui {
 
     fn apply(&mut self, reply: Reply, context: &ComponentContext<Self>) {
         self.busy = false;
+        self.waiting = None;
         self.loaded = true;
         match reply {
             Ok(data) => {
@@ -297,11 +316,107 @@ impl Ui {
 
     fn open_tab(&mut self, tab: Tab, context: &ComponentContext<Self>) {
         self.tab = tab;
+        self.clear_secrets();
+        if self.is_locked() {
+            return;
+        }
         self.result = None;
         self.items = None;
         if tab == Tab::Clean {
             self.simulate(context);
         }
+    }
+
+    fn is_locked(&self) -> bool {
+        self.current().is_some_and(|p| p["locked"] == json!(true))
+    }
+
+    fn clear_secrets(&mut self) {
+        self.fields = Default::default();
+        self.generated = None;
+    }
+
+    fn vault_work(&mut self, waiting: &'static str, done: &'static str, method: &'static str, by_path: bool, secrets: &[usize], context: &ComponentContext<Self>) {
+        let Some(profile) = self.current() else {
+            return;
+        };
+        let mut args = vec![profile[if by_path { "path" } else { "name" }].clone()];
+        args.extend(secrets.iter().map(|i| json!(self.fields[*i])));
+        self.waiting = Some(waiting);
+        self.work(context, move || {
+            let reply = call(method, Value::Array(args));
+            Msg::VaultDone(done, reply, call("load", json!([])))
+        });
+    }
+
+    fn password_field(&self, index: usize, name: &str, idle: bool, context: &ViewContext<Self>) -> View {
+        PasswordBox::new()
+            .password(&self.fields[index])
+            .placeholder_text(name)
+            .automation_name(name)
+            .is_enabled(idle)
+            .max_width(420.0)
+            .horizontal_alignment(HorizontalAlignment::Left)
+            .width(420.0)
+            .on_password_changed(context.callback(move |text: std::rc::Rc<str>| Msg::Field(index, text.to_string())))
+            .into()
+    }
+
+    fn new_password(&self, idle: bool, context: &ViewContext<Self>) -> Vec<View> {
+        let mut body: Vec<View> = vec![button("Gerar senha forte", idle, context.message(Msg::PasswordNew)).into()];
+        if let Some(password) = &self.generated {
+            body.push(mono(password).font_size(18.0).is_text_selection_enabled(true).into());
+            body.push(alert("Guarde esta senha agora, fora deste PC. Ela não fica salva. Sem ela, a conta trancada não abre nunca mais.", WARN_BG, WARN));
+            body.push(button("Copiar senha", idle, context.message(Msg::CopySecret(password.clone()))).into());
+        }
+        body.push(self.password_field(1, "Senha nova", idle, context));
+        body.push(self.password_field(2, "Repita a senha nova", idle, context));
+        body
+    }
+
+    fn vault_page(&self, profile: &Value, idle: bool, context: &ViewContext<Self>) -> View {
+        let mut body: Vec<View> = Vec::new();
+        if profile["protected"] != json!(true) {
+            body.push(heading("Proteger esta conta com senha").into());
+            body.push(muted("A senha é opcional. Sem ela, a conta funciona normalmente. Ao trancar, a pasta inteira vira um arquivo criptografado: login, conversas e configurações. Sem a senha, ninguém abre, nem copiando o arquivo.").into());
+            body.extend(self.new_password(idle, context));
+            body.push(primary("Criar senha", idle, context.message(Msg::Protect)).into());
+        } else {
+            body.push(heading("Conta com senha").into());
+            body.push(muted("A conta está aberta agora. Enquanto estiver aberta, quem usa este usuário do Windows consegue ver os arquivos dela.").into());
+            body.push(primary("Trancar agora", idle, context.message(Msg::Lock)).into());
+            body.push(
+                CheckBox::new()
+                    .is_checked(profile["lockOnClose"] == json!(true))
+                    .is_enabled(idle)
+                    .automation_name("Trancar ao fechar o programa")
+                    .on_is_checked_changed(context.callback(|on: Option<bool>| Msg::LockOnClose(on.unwrap_or(false))))
+                    .content(label("Trancar ao fechar o programa"))
+                    .into(),
+            );
+            body.push(heading("Trocar ou tirar a senha").margin(Thickness::new(0.0, 26.0, 0.0, 0.0)).into());
+            body.push(self.password_field(0, "Senha atual", idle, context));
+            body.extend(self.new_password(idle, context));
+            body.push(
+                row(vec![
+                    button("Trocar senha", idle, context.message(Msg::ChangePassword)).into(),
+                    danger("Tirar a senha", idle, context.message(Msg::RemovePassword)).into(),
+                ])
+                .into(),
+            );
+        }
+        body.push(alert("O que a senha não esconde: o T3 Code guarda as conversas dele em outro lugar, comum a todos que usam este usuário do Windows.", WARN_BG, WARN));
+        stack(body).into()
+    }
+
+    fn locked_page(&self, profile: &Value, idle: bool, context: &ViewContext<Self>) -> View {
+        stack(vec![
+            label(string(&profile["name"])).font_size(30.0).font_weight(FontWeight::SEMI_BOLD).into(),
+            muted("Conta trancada. Digite a senha para abrir.").into(),
+            self.password_field(0, "Senha", idle, context),
+            primary("Abrir conta", idle, context.message(Msg::Unlock)).into(),
+        ])
+        .into()
     }
 
     fn login_stage(&self) -> &str {
@@ -318,8 +433,10 @@ impl Ui {
             let active = self.selected.as_deref() == Some(path.as_str());
             let detail = match email {
                 Some(email) => self.secret(email),
+                None if profile["locked"] == json!(true) => "Trancada".to_string(),
                 None => "Sem login".to_string(),
             };
+            let healthy = healthy || profile["locked"] == json!(true);
             list.push(
                 Border::new()
                     .background(if active { HOVER } else { SIDE })
@@ -361,6 +478,7 @@ impl Ui {
                     stack(vec![
                         primary("Adicionar conta", idle, context.message(Msg::LoginStart)).horizontal_alignment(wide).into(),
                         button("Proteger todos os perfis", idle, context.message(Msg::Harden)).horizontal_alignment(wide).into(),
+                        button("Trancar todas", idle, context.message(Msg::LockAll)).horizontal_alignment(wide).into(),
                     ]),
                     ScrollViewer::new().grid_row(1).content(StackPanel::new().spacing(4.0).margin(Thickness::new(0.0, 0.0, 14.0, 0.0)).children(list)),
                     stack(vec![
@@ -722,6 +840,9 @@ impl Ui {
     }
 
     fn page(&self, idle: bool, context: &ViewContext<Self>) -> View {
+        if let Some(waiting) = self.waiting {
+            return stack(vec![heading(waiting).into(), ProgressBar::new().is_indeterminate(true).into(), muted("Contas grandes podem levar um tempo. Não feche o programa.").into()]).into();
+        }
         if let Some(login) = &self.login {
             return self.login_page(login, context);
         }
@@ -732,6 +853,9 @@ impl Ui {
             let text = if self.loaded { "Nenhum perfil encontrado. Adicione a primeira conta." } else { "Lendo os perfis" };
             return muted(text).into();
         };
+        if profile["locked"] == json!(true) {
+            return self.locked_page(profile, idle, context);
+        }
         let email = shown(&profile["ids"]["email"]);
         let fact = |good: bool, text: &str| -> View {
             row(vec![
@@ -788,6 +912,7 @@ impl Ui {
                 tab(Tab::Overview, "Visão geral", Msg::ShowOverview),
                 tab(Tab::Clean, "Limpeza", Msg::ShowClean),
                 tab(Tab::Compare, "Comparar", Msg::ShowCompare),
+                tab(Tab::Vault, "Senha", Msg::ShowVault),
             ])
             .margin(Thickness::new(0.0, 6.0, 0.0, 10.0))
             .into(),
@@ -796,6 +921,7 @@ impl Ui {
             Tab::Overview => self.overview(profile, context),
             Tab::Clean => self.cleaning(profile, idle, context),
             Tab::Compare => self.comparing(profile, idle, context),
+            Tab::Vault => self.vault_page(profile, idle, context),
         });
         stack(body).into()
     }
@@ -868,6 +994,9 @@ impl Component for Ui {
             login: None,
             code: String::new(),
             poll: None,
+            fields: Default::default(),
+            generated: None,
+            waiting: None,
         }
     }
 
@@ -913,6 +1042,89 @@ impl Component for Ui {
             Msg::ShowOverview => self.open_tab(Tab::Overview, context),
             Msg::ShowClean => self.open_tab(Tab::Clean, context),
             Msg::ShowCompare => self.open_tab(Tab::Compare, context),
+            Msg::ShowVault => self.open_tab(Tab::Vault, context),
+            Msg::PasswordNew => {
+                context.spawn_background(|_| Msg::PasswordMade(call("password_new", json!([]))));
+            }
+            Msg::PasswordMade(reply) => match reply {
+                Ok(password) => {
+                    self.generated = Some(string(&password));
+                    self.fields[1] = string(&password);
+                    self.fields[2].clear();
+                }
+                Err(e) => self.notify(e, true, context),
+            },
+            Msg::Field(index, text) => self.fields[index] = text,
+            Msg::CopySecret(text) => {
+                context.spawn_background(move |_| Msg::Copied(call("copy_secret", json!([text]))));
+            }
+            Msg::Protect => self.vault_work("Criando a senha", "Senha criada. Agora você pode trancar a conta.", "protect", true, &[1, 2], context),
+            Msg::Lock => self.vault_work("Trancando a conta", "Conta trancada", "lock", true, &[], context),
+            Msg::Unlock => self.vault_work("Abrindo a conta", "Conta aberta", "unlock", false, &[0], context),
+            Msg::ChangePassword => self.vault_work("Trocando a senha", "Senha trocada", "change_password", false, &[0, 1, 2], context),
+            Msg::RemovePassword => self.vault_work("Tirando a senha", "A conta ficou sem senha", "remove_password", false, &[0], context),
+            Msg::VaultDone(done, reply, loaded) => {
+                self.apply(loaded, context);
+                match reply {
+                    Ok(warning) => {
+                        self.clear_secrets();
+                        self.items = None;
+                        self.result = None;
+                        if let Some(path) = self.selected.clone().filter(|_| self.is_locked()) {
+                            self.marked.remove(&path);
+                        }
+                        if self.tab == Tab::Clean {
+                            self.tab = Tab::Overview;
+                        }
+                        match shown(&warning) {
+                            Some(text) => self.notify(text, true, context),
+                            None => self.notify(done, false, context),
+                        }
+                    }
+                    Err(e) => self.notify(e, true, context),
+                }
+            }
+            Msg::LockAll => {
+                self.clear_secrets();
+                self.waiting = Some("Trancando as contas com senha");
+                self.work(context, || {
+                    let reply = call("lock_all", json!([]));
+                    Msg::LockedAll(reply, call("load", json!([])))
+                });
+            }
+            Msg::LockedAll(reply, loaded) => {
+                self.apply(loaded, context);
+                self.items = None;
+                self.result = None;
+                self.marked.clear();
+                if self.tab == Tab::Clean {
+                    self.tab = Tab::Overview;
+                }
+                match reply {
+                    Ok(data) => {
+                        let problems: Vec<String> = data["problems"].as_array().map(|a| a.iter().map(string).collect()).unwrap_or_default();
+                        let locked = count(&data["locked"]);
+                        if !problems.is_empty() {
+                            self.notify(problems.join("\n"), true, context);
+                        } else if locked == 0 {
+                            self.notify("Nenhuma conta aberta com senha", false, context);
+                        } else {
+                            self.notify(plural(locked, "conta trancada", "contas trancadas"), false, context);
+                        }
+                    }
+                    Err(e) => self.notify(e, true, context),
+                }
+            }
+            Msg::LockOnClose(on) => {
+                let current = self.current().is_some_and(|p| p["lockOnClose"] == json!(true));
+                if let (true, Some(name)) = (on != current, self.current().map(|p| p["name"].clone())) {
+                    self.work(context, move || {
+                        let reply = call("set_lock_on_close", json!([name, on]));
+                        let done = if on { "Vai trancar ao fechar" } else { "Não tranca mais ao fechar" };
+                        Msg::VaultDone(done, reply, call("load", json!([])))
+                    });
+                }
+            }
             Msg::Simulated(reply) => {
                 self.busy = false;
                 match reply {

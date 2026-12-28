@@ -3,11 +3,12 @@
 mod api;
 mod manager;
 mod ui;
+mod vault;
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, WAIT_TIMEOUT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
 use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, IsIconic, LoadImageW, SendMessageW, SetForegroundWindow, ShowWindow, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_SHARED,
@@ -27,28 +28,35 @@ pub fn set_window_icon(raw: *mut core::ffi::c_void) {
     }
 }
 
-fn show_existing() {
+fn show_existing() -> bool {
     unsafe {
         if let Ok(window) = FindWindowW(w!("WinUIDesktopWin32WindowClass"), w!("Claude Manager")) {
             if IsIconic(window).as_bool() {
                 let _ = ShowWindow(window, SW_RESTORE);
             }
             let _ = SetForegroundWindow(window);
+            return true;
         }
     }
+    false
 }
 
 fn main() {
     unsafe {
         let _ = SetCurrentProcessExplicitAppUserModelID(w!("claude.tools.manager"));
-        let instance = CreateMutexW(None, false, w!("Local\\ClaudeManagerRust"));
-        if instance.is_ok() && GetLastError() == ERROR_ALREADY_EXISTS {
-            show_existing();
-            return;
+        let instance = CreateMutexW(None, true, w!("Local\\ClaudeManagerRust"));
+        let running = GetLastError() == ERROR_ALREADY_EXISTS;
+        if let (Ok(instance), true) = (instance, running) {
+            if show_existing() || WaitForSingleObject(instance, 60000) == WAIT_TIMEOUT {
+                return;
+            }
         }
     }
+    vault::recover();
     let result = windows_reactor::App::run_component::<ui::Ui>(());
     let _ = api::respond(ui::api_state(), "login_cancel", &serde_json::json!([]));
+    let _ = vault::lock_many(true);
+    vault::wait_idle();
     if result.is_err() {
         std::process::exit(1);
     }
@@ -185,6 +193,7 @@ mod tests {
         assert_eq!(call(&state, "login_state", json!([]))["stage"], json!("cancelled"));
         assert!(!home.join(".claude-conta2").exists());
 
+        super::vault::tests::run(&home);
         fs::remove_dir_all(&home).ok();
     }
 }

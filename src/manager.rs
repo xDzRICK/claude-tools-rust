@@ -131,6 +131,10 @@ pub fn is_default(profile: &Path) -> bool {
     normalize(profile) == normalize(&home().join(".claude"))
 }
 
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    normalize(a) == normalize(b)
+}
+
 fn normalize(path: &Path) -> String {
     path.to_string_lossy().to_lowercase().replace('/', "\\").trim_end_matches('\\').to_string()
 }
@@ -215,6 +219,7 @@ pub fn discover_profiles() -> Result<Vec<PathBuf>, String> {
             }
         }
     }
+    found.retain(|p| !(same_path(p, &home().join(file_name(p))) && crate::vault::is_locked(&file_name(p))));
     found.sort_by(|a, b| normalize(a).cmp(&normalize(b)));
     Ok(found)
 }
@@ -576,6 +581,11 @@ pub fn next_number() -> Result<i64, String> {
             }
         }
     }
+    for name in crate::vault::locked_names() {
+        if let Some(n) = name.strip_prefix(".claude-conta").and_then(|rest| rest.parse::<i64>().ok()) {
+            used.push(n);
+        }
+    }
     for key in t3_instances()?.keys() {
         if let Some(rest) = key.strip_prefix("claude-conta-") {
             if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
@@ -687,6 +697,53 @@ pub fn copy_text(text: &str) -> Result<(), String> {
     child.stdin.as_mut().ok_or("sem stdin")?.write_all(&bytes).map_err(|e| e.to_string())?;
     child.wait().map_err(|e| e.to_string())?;
     Ok(())
+}
+
+pub fn copy_secret(text: &str) -> Result<(), String> {
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Foundation::{GlobalFree, HANDLE};
+    use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData};
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+
+    unsafe fn put(format: u32, bytes: &[u8]) -> windows::core::Result<()> {
+        unsafe {
+            let memory = GlobalAlloc(GMEM_MOVEABLE, bytes.len())?;
+            let target = GlobalLock(memory) as *mut u8;
+            if target.is_null() {
+                let _ = GlobalFree(Some(memory));
+                return Err(windows::core::Error::from_thread());
+            }
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), target, bytes.len());
+            let _ = GlobalUnlock(memory);
+            if let Err(e) = SetClipboardData(format, Some(HANDLE(memory.0))) {
+                let _ = GlobalFree(Some(memory));
+                return Err(e);
+            }
+            Ok(())
+        }
+    }
+
+    let private: [PCWSTR; 3] = [
+        w!("ExcludeClipboardContentFromMonitorProcessing"),
+        w!("CanIncludeInClipboardHistory"),
+        w!("CanUploadToCloudClipboard"),
+    ];
+    let bytes: Vec<u8> = text.encode_utf16().chain([0]).flat_map(|unit| unit.to_le_bytes()).collect();
+    unsafe {
+        OpenClipboard(None).map_err(|e| e.to_string())?;
+        let result = (|| {
+            EmptyClipboard()?;
+            for name in private {
+                put(RegisterClipboardFormatW(name), &[0u8; 4])?;
+            }
+            put(13, &bytes)
+        })();
+        if result.is_err() {
+            let _ = EmptyClipboard();
+        }
+        let _ = CloseClipboard();
+        result.map_err(|e| e.to_string())
+    }
 }
 
 pub fn open_folder(profile: &Path) {

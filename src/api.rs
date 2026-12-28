@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
-use crate::manager;
+use crate::{manager, vault};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -354,6 +354,8 @@ fn describe(profile: &Path, pids: &std::collections::HashSet<String>, auto: &[St
         "privacy": privacy,
         "t3": manager::t3_names(profile)?,
         "inUse": manager::in_use(profile, Some(pids)),
+        "protected": vault::is_protected(&file_name(profile)),
+        "lockOnClose": vault::lock_on_close(&file_name(profile)),
         "autoClean": auto.iter().any(|p| p == &profile.to_string_lossy()),
         "error": error,
         "size": cleanable + projects + plugins + other,
@@ -375,9 +377,36 @@ pub fn dispatch(state: &Arc<Mutex<ApiState>>, method: &str, args: &Value) -> Res
         "load" => {
             let pids = manager::running_claude_pids();
             let auto = config_auto_clean()?;
-            let profiles: Vec<Value> =
+            let mut profiles: Vec<Value> =
                 manager::discover_profiles()?.iter().map(|p| describe(p, &pids, &auto)).collect::<Result<_, _>>()?;
+            for name in vault::locked_names() {
+                profiles.push(json!({"path": manager::home().join(&name).to_string_lossy(), "name": name, "locked": true}));
+            }
+            profiles.sort_by_key(|p| p["name"].as_str().unwrap_or_default().to_lowercase());
             Ok(json!({"machineId": manager::get_machine_id(), "profiles": profiles}))
+        }
+        "password_new" => Ok(json!(vault::generate_password())),
+        "copy_secret" => manager::copy_secret(&arg_str(args, 0)?).map(|_| Value::Null),
+        "protect" => vault::protect(&find_profile(&arg_str(args, 0)?)?, &arg_str(args, 1)?, &arg_str(args, 2)?).map(|_| Value::Null),
+        "lock" => vault::lock(&find_profile(&arg_str(args, 0)?)?).map(|w| json!(w)),
+        "unlock" => vault::unlock(&arg_str(args, 0)?, &arg_str(args, 1)?).map(|w| json!(w)),
+        "change_password" => {
+            vault::change_password(&arg_str(args, 0)?, &arg_str(args, 1)?, &arg_str(args, 2)?, &arg_str(args, 3)?).map(|_| Value::Null)
+        }
+        "remove_password" => vault::remove_password(&arg_str(args, 0)?, &arg_str(args, 1)?).map(|_| Value::Null),
+        "set_lock_on_close" => vault::set_lock_on_close(&arg_str(args, 0)?, arg_bool(args, 1)).map(|_| Value::Null),
+        "lock_all" => {
+            let results = vault::lock_many(false);
+            let locked = results.values().filter(|r| r.is_ok()).count();
+            let mut problems: Vec<String> = results
+                .into_iter()
+                .filter_map(|(name, result)| match result {
+                    Ok(None) => None,
+                    Ok(Some(text)) | Err(text) => Some(format!("{}: {}", name, text)),
+                })
+                .collect();
+            problems.sort();
+            Ok(json!({"locked": locked, "problems": problems}))
         }
         "harden_all" => {
             let mut results = Vec::new();
